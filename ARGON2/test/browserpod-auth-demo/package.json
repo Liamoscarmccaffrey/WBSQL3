@@ -1,0 +1,15 @@
+{
+  "name": "browserpod-auth-demo",
+  "version": "0.1.0",
+  "description": "End-to-end auth demo: signup/login flow inside browserpod, using argon2-wasm-override + WBSQL3 wasm sqlite, persisted across pod restarts.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "stage": "node scripts/stage.js",
+    "serve": "node scripts/serve.js",
+    "dev": "npm run stage && npm run serve"
+  },
+  "dependencies": {
+    "browserpod": "^2.6.3"
+  }
+}

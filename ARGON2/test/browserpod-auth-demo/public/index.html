@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Auth demo — argon2 + sqlite, all in the browser</title>
+  <style>
+    body { font-family: system-ui; margin: 1.5rem; max-width: 70rem; }
+    h1 { margin-bottom: 0.2rem; }
+    h1 + p { color: #555; margin-top: 0; }
+    .config, .row { margin: 0.4rem 0; }
+    label { display: inline-block; min-width: 6rem; }
+    input { width: 22rem; padding: 4px; font-family: ui-monospace, monospace; }
+    button { padding: 6px 14px; margin-right: 4px; }
+    #status { font-weight: 600; margin: 0.6rem 0; min-height: 1.2em; }
+    .pass { color: #2c2; } .fail { color: #c22; }
+    .panel { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-top: 1rem; }
+    .card  { border: 1px solid #ddd; padding: 0.8rem 1rem; border-radius: 6px; }
+    .card h3 { margin: 0 0 0.4rem; }
+    pre#log { background: #111; color: #eee; padding: 1rem; white-space: pre-wrap;
+              font-family: ui-monospace, monospace; max-height: 24rem; overflow: auto;
+              font-size: 12.5px; margin-top: 1rem; }
+    .users { font-family: ui-monospace, monospace; font-size: 13px; margin-top: 0.4rem; }
+    .users li { padding: 2px 0; }
+    small { color: #777; }
+  </style>
+</head>
+<body>
+  <h1>Auth demo</h1>
+  <p>Real signup/login flow running entirely client-side: argon2 password hashing (wasm) and SQLite storage (wasm), inside a browserpod guest, persisted across pod restarts.</p>
+
+  <div class="config">
+    <div class="row"><label>API key:</label>
+      <input id="apiKey" placeholder="bp_..." autocomplete="off"></div>
+    <div class="row"><label>Storage key:</label>
+      <input id="storageKey" value="auth-demo" autocomplete="off">
+      <small>Same value across runs = same DB = signup persists.</small></div>
+    <div class="row">
+      <button id="boot">Boot pod & start auth service</button>
+      <button id="rebootDestructive" title="Clear local OPFS overlay for this storage key, then re-boot — wipes the DB">Reset DB &amp; reboot</button>
+    </div>
+  </div>
+
+  <p id="status">Idle.</p>
+
+  <div class="panel">
+    <div class="card">
+      <h3>Sign up</h3>
+      <div class="row"><label>Username:</label><input id="signupUser"></div>
+      <div class="row"><label>Password:</label><input id="signupPass" type="password"></div>
+      <button id="doSignup" disabled>Sign up</button>
+    </div>
+    <div class="card">
+      <h3>Log in</h3>
+      <div class="row"><label>Username:</label><input id="loginUser"></div>
+      <div class="row"><label>Password:</label><input id="loginPass" type="password"></div>
+      <button id="doLogin" disabled>Log in</button>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:1rem">
+    <h3>Users in the database</h3>
+    <button id="refresh" disabled>Refresh</button>
+    <button id="dump"    disabled>Show stored hashes</button>
+    <ul id="users" class="users"></ul>
+    <pre id="hashes" class="users" style="margin-top:0.6rem; white-space: pre-wrap; word-break: break-all;"></pre>
+  </div>
+
+  <pre id="log"></pre>
+
+  <script type="module">
+    import { BrowserPod } from '/node_modules/browserpod/index.js';
+
+    const $ = (id) => document.getElementById(id);
+    const log = (s)  => { const el = $('log'); el.textContent += s; el.scrollTop = el.scrollHeight; };
+    const setStatus = (text, cls) => { $('status').textContent = text; $('status').className = cls || ''; };
+
+    let pod = null;
+    let procStdin = null;
+    let lineHandlers = [];   // FIFO of (line) => boolean (true = consume)
+    function expectLine(matcher) {
+      return new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error('timeout waiting for ' + matcher)), 30_000);
+        lineHandlers.push((line) => {
+          if (typeof matcher === 'string' ? line.startsWith(matcher) : matcher.test(line)) {
+            clearTimeout(t); resolve(line); return true;
+          }
+          return false;
+        });
+      });
+    }
+
+    async function fetchManifest() {
+      const r = await fetch('/app/manifest.json');
+      if (!r.ok) throw new Error('manifest: ' + r.status);
+      return r.json();
+    }
+    async function fetchBytes(rel) {
+      const r = await fetch('/app/' + rel);
+      if (!r.ok) throw new Error('fetch ' + rel + ': ' + r.status);
+      return new Uint8Array(await r.arrayBuffer());
+    }
+    async function stage(p, rel) {
+      const bytes = await fetchBytes(rel);
+      const dest = '/home/user/app/' + rel;
+      try { await p.createDirectory(dest.slice(0, dest.lastIndexOf('/')), { recursive: true }); } catch {}
+      const f = await p.createFile(dest, 'binary');
+      await f.write(bytes.buffer);
+      await f.close();
+    }
+
+    async function boot() {
+      const apiKey = $('apiKey').value.trim();
+      if (!apiKey) { setStatus('Provide an API key.', 'fail'); return; }
+      $('boot').disabled = true;
+      $('log').textContent = '';
+      try {
+        setStatus('Booting pod…');
+        pod = await BrowserPod.boot({ apiKey, storageKey: $('storageKey').value.trim() || 'auth-demo' });
+        setStatus('Staging app into guest…');
+        const manifest = await fetchManifest();
+        for (const rel of manifest) { log('stage ' + rel + '\n'); await stage(pod, rel); }
+
+        setStatus('Starting auth service inside guest…');
+        const decoder = new TextDecoder();
+        let lineBuf = '';
+        const terminal = await pod.createCustomTerminal({
+          onOutput(buf) {
+            const view  = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+            const safe  = new Uint8Array(view.byteLength);
+            safe.set(view);
+            const chunk = decoder.decode(safe, { stream: true });
+            log(chunk);
+            lineBuf += chunk;
+            let idx;
+            while ((idx = lineBuf.indexOf('\n')) !== -1) {
+              const line = lineBuf.slice(0, idx).replace(/\r$/, '');
+              lineBuf = lineBuf.slice(idx + 1);
+              for (let i = 0; i < lineHandlers.length; i++) {
+                if (lineHandlers[i](line)) { lineHandlers.splice(i, 1); break; }
+              }
+            }
+          },
+        });
+        // Keep the auth service running; don't await pod.run().
+        pod.run('node', ['/home/user/app/auth.js'], { terminal, cwd: '/home/user/app' });
+        procStdin = (s) => terminal.readData(s);
+
+        await expectLine('READY');
+        setStatus('Ready. Sign up or log in below.', 'pass');
+        for (const btn of ['doSignup','doLogin','refresh','dump']) $(btn).disabled = false;
+        refreshUsers();
+      } catch (e) {
+        log('\n[exception] ' + (e && e.stack || e) + '\n');
+        setStatus('FAIL: ' + (e && e.message || e), 'fail');
+        $('boot').disabled = false;
+      }
+    }
+
+    function send(cmd) {
+      if (!procStdin) throw new Error('not ready');
+      procStdin(cmd + '\n');
+    }
+
+    async function signup(user, pass) {
+      send(`signup ${user} ${pass}`);
+      return await expectLine(/^(SIGNUP_OK|USER_EXISTS|ERROR) /);
+    }
+    async function login(user, pass) {
+      send(`login ${user} ${pass}`);
+      return await expectLine(/^(LOGIN_OK|LOGIN_FAIL|NO_SUCH_USER|ERROR) /);
+    }
+    async function listUsers() {
+      send('list');
+      const line = await expectLine(/^USERS /);
+      return JSON.parse(line.slice('USERS '.length));
+    }
+    async function dumpHashes() {
+      send('dump');
+      const line = await expectLine(/^DUMP /);
+      return JSON.parse(line.slice('DUMP '.length));
+    }
+
+    async function refreshUsers() {
+      try {
+        const users = await listUsers();
+        $('users').innerHTML = users.length
+          ? users.map(u => `<li>${u.username} <small>(${u.created})</small></li>`).join('')
+          : '<li><small>(none)</small></li>';
+      } catch (e) { log('list failed: ' + e.message + '\n'); }
+    }
+
+    $('boot').addEventListener('click', boot);
+
+    $('doSignup').addEventListener('click', async () => {
+      const u = $('signupUser').value.trim(), p = $('signupPass').value;
+      if (!u || !p) { setStatus('Need username and password.', 'fail'); return; }
+      setStatus(`Signing up "${u}"…`);
+      try {
+        const res = await signup(u, p);
+        if (res.startsWith('SIGNUP_OK')) { setStatus(`Signed up "${u}".`, 'pass'); $('signupUser').value=''; $('signupPass').value=''; await refreshUsers(); }
+        else setStatus(res, 'fail');
+      } catch (e) { setStatus('Signup error: ' + e.message, 'fail'); }
+    });
+
+    $('doLogin').addEventListener('click', async () => {
+      const u = $('loginUser').value.trim(), p = $('loginPass').value;
+      if (!u || !p) { setStatus('Need username and password.', 'fail'); return; }
+      setStatus(`Logging in "${u}"…`);
+      try {
+        const res = await login(u, p);
+        if (res.startsWith('LOGIN_OK')) setStatus(`Welcome back, ${u}.`, 'pass');
+        else setStatus(res, 'fail');
+      } catch (e) { setStatus('Login error: ' + e.message, 'fail'); }
+    });
+
+    $('refresh').addEventListener('click', refreshUsers);
+
+    $('dump').addEventListener('click', async () => {
+      try {
+        const rows = await dumpHashes();
+        $('hashes').textContent = rows.length
+          ? rows.map(r => r.username + ':\n  ' + r.password_hash).join('\n\n')
+          : '(no users)';
+      } catch (e) { setStatus('Dump error: ' + e.message, 'fail'); }
+    });
+
+    $('rebootDestructive').addEventListener('click', async () => {
+      // Naive: just change the storageKey to a fresh value so a new overlay is used.
+      // Truly clearing OPFS requires user gesture + browser-specific API; we punt.
+      $('storageKey').value = 'auth-demo-' + Math.random().toString(36).slice(2, 6);
+      setStatus('Storage key rotated. Click "Boot pod & start auth service" to start fresh.');
+      $('boot').disabled = false;
+      for (const btn of ['doSignup','doLogin','refresh','dump']) $(btn).disabled = true;
+      pod = null; procStdin = null; lineHandlers = [];
+    });
+  </script>
+</body>
+</html>

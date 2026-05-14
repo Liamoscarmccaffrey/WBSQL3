@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>argon2-wasm-override inside browserpod</title>
+  <style>
+    body { font-family: system-ui; margin: 1.5rem; max-width: 70rem; }
+    #status { font-weight: 600; margin: 0.5rem 0 1rem; }
+    .pass { color: #2c2; } .fail { color: #c22; }
+    #out  { background: #111; color: #eee; padding: 1rem; white-space: pre-wrap;
+            font-family: ui-monospace, monospace; max-height: 70vh; overflow: auto;
+            font-size: 13px; }
+    input { width: 26rem; padding: 4px; font-family: monospace; }
+    button { padding: 6px 14px; margin-right: 4px; }
+    label  { display: inline-block; min-width: 6rem; }
+    .row   { margin: 4px 0; }
+  </style>
+</head>
+<body>
+  <h1>argon2-wasm-override inside browserpod</h1>
+  <p>Boots a browserpod pod, stages the argon2 wasm override + its JS layer into
+     <code>/home/user/argon2/</code>, runs <code>node smoke.js</code> in the guest,
+     asserts on <code>OK — argon2-wasm-override ran inside browserpod.</code></p>
+
+  <p>
+    <div class="row"><label>API key:</label>
+      <input id="apiKey" placeholder="bp_..." autocomplete="off"></div>
+  </p>
+
+  <p><button id="run">Run smoke test</button></p>
+  <p id="status">Idle.</p>
+  <pre id="out"></pre>
+
+  <script type="module">
+    import { BrowserPod } from '/node_modules/browserpod/index.js';
+
+    const $ = (id) => document.getElementById(id);
+    const out = $('out'), status = $('status');
+    const apiInput = $('apiKey');
+    const runBtn = $('run');
+
+    const log = (s)  => { out.textContent += s; out.scrollTop = out.scrollHeight; };
+    const setStatus = (text, cls) => { status.textContent = text; status.className = cls || ''; };
+
+    async function fetchManifest() {
+      const r = await fetch('/argon2/manifest.json');
+      if (!r.ok) throw new Error(`manifest fetch failed: ${r.status}`);
+      return r.json();
+    }
+    async function fetchBytes(rel) {
+      const r = await fetch('/argon2/' + rel);
+      if (!r.ok) throw new Error(`fetch ${rel}: ${r.status}`);
+      return new Uint8Array(await r.arrayBuffer());
+    }
+    async function stage(pod, rel) {
+      const bytes = await fetchBytes(rel);
+      const dest = '/home/user/argon2/' + rel;
+      const dir  = dest.slice(0, dest.lastIndexOf('/'));
+      try { await pod.createDirectory(dir, { recursive: true }); } catch {}
+      const f = await pod.createFile(dest, 'binary');
+      await f.write(bytes.buffer);
+      await f.close();
+    }
+
+    runBtn.addEventListener('click', async () => {
+      const apiKey = apiInput.value.trim();
+      if (!apiKey) { setStatus('Provide an API key.', 'fail'); return; }
+      runBtn.disabled = true;
+      out.textContent = '';
+      try {
+        setStatus('Booting pod…');
+        const pod = await BrowserPod.boot({ apiKey });
+
+        setStatus('Reading manifest…');
+        const manifest = await fetchManifest();
+        setStatus(`Staging ${manifest.length} files into guest…`);
+        for (const rel of manifest) {
+          log(`stage ${rel}\n`);
+          await stage(pod, rel);
+        }
+
+        setStatus('Running smoke.js inside guest…');
+        let captured = '';
+        const decoder = new TextDecoder();
+        const terminal = await pod.createCustomTerminal({
+          onOutput(buf) {
+            const view  = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+            const bytes = new Uint8Array(view.byteLength);
+            bytes.set(view);
+            const chunk = decoder.decode(bytes, { stream: true });
+            captured += chunk;
+            log(chunk);
+          },
+        });
+        await pod.run('node', ['/home/user/argon2/smoke.js'], {
+          terminal,
+          cwd: '/home/user/argon2',
+        });
+
+        const ok = captured.includes('OK — argon2-wasm-override ran inside browserpod.');
+        setStatus(ok ? 'PASS — argon2-wasm-override works inside browserpod' : 'FAIL — expected OK marker not seen', ok ? 'pass' : 'fail');
+      } catch (e) {
+        log('\n[exception] ' + (e && e.stack || e) + '\n');
+        setStatus('FAIL: ' + (e && e.message || e), 'fail');
+      } finally {
+        runBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
