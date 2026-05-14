@@ -1,0 +1,15 @@
+{
+  "name": "wbsql3-bp-test",
+  "version": "0.1.0",
+  "description": "Boots a browserpod instance and verifies the WBSQL3 wasm override runs inside the guest.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "stage": "node scripts/stage.js",
+    "serve": "node scripts/serve.js",
+    "dev": "npm run stage && npm run serve"
+  },
+  "dependencies": {
+    "browserpod": "^2.6.3"
+  }
+}

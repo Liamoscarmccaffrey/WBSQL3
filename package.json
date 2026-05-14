@@ -1,0 +1,20 @@
+{
+  "name": "better-sqlite3-wasm-override",
+  "version": "0.1.0",
+  "description": "WASM-backed drop-in nativeBinding for better-sqlite3.",
+  "main": "src/index.js",
+  "type": "commonjs",
+  "scripts": {
+    "fetch:sqlite": "node scripts/fetch-sqlite.js",
+    "build:wasm": "node scripts/build-wasm.js",
+    "build": "npm run fetch:sqlite && npm run build:wasm",
+    "test": "node test/smoke.js"
+  },
+  "files": [
+    "src/",
+    "dist/"
+  ],
+  "dependencies": {
+    "better-sqlite3": "^12.10.0"
+  }
+}

@@ -1,0 +1,5 @@
+node_modules/
+vendor/
+dist/*.o
+test/browserpod-WBSQL3-test/public/wbsql3/
+.DS_Store

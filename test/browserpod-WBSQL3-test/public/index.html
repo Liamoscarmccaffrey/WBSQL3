@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>WBSQL3 inside browserpod</title>
+  <style>
+    body { font-family: system-ui; margin: 1.5rem; max-width: 70rem; }
+    #status { font-weight: 600; margin: 0.5rem 0 1rem; }
+    .pass { color: #2c2; } .fail { color: #c22; }
+    #out  { background: #111; color: #eee; padding: 1rem; white-space: pre-wrap;
+            font-family: ui-monospace, monospace; max-height: 70vh; overflow: auto;
+            font-size: 13px; }
+    input { width: 26rem; padding: 4px; font-family: monospace; }
+    button { padding: 6px 14px; margin-right: 4px; }
+    label  { display: inline-block; min-width: 6rem; }
+    .row   { margin: 4px 0; }
+  </style>
+</head>
+<body>
+  <h1>WBSQL3 inside browserpod</h1>
+  <p>Boots a browserpod pod, stages the wasm override + better-sqlite3's JS
+     layer into <code>/home/user/wbsql3/</code>, and runs a guest test script.</p>
+
+  <p>
+    <div class="row"><label>API key:</label>
+      <input id="apiKey" placeholder="bp_..." autocomplete="off"></div>
+    <div class="row"><label>Storage key:</label>
+      <input id="storageKey" value="wbsql3-test" autocomplete="off">
+      <small>Same value across runs = same overlay = data persists.</small></div>
+  </p>
+
+  <p>
+    <button id="runSmoke">1. Smoke (in-memory)</button>
+    <button id="runWrite">2. Persist: write</button>
+    <button id="runRead">3. Persist: read back</button>
+    <button id="runShell">4. Open SQL shell</button>
+  </p>
+  <p id="status">Idle.</p>
+  <pre id="out"></pre>
+
+  <h2 style="margin-top:1.2rem">SQL shell</h2>
+  <p><small>Persisted across pod reboots when the same Storage key is used.
+     Type SQL ending with <code>;</code>, or <code>.tables</code> / <code>.schema</code> / <code>.quit</code>.</small></p>
+  <div id="term" style="height:24rem; background:#000; padding:4px;"></div>
+
+  <script type="module">
+    import { BrowserPod } from '/node_modules/browserpod/index.js';
+
+    const $ = (id) => document.getElementById(id);
+    const out = $('out'), status = $('status');
+    const apiInput = $('apiKey'), storageInput = $('storageKey');
+    const buttons = [$('runSmoke'), $('runWrite'), $('runRead'), $('runShell')];
+
+    function log(s)  { out.textContent += s; out.scrollTop = out.scrollHeight; }
+    function setStatus(text, cls) { status.textContent = text; status.className = cls || ''; }
+
+    async function fetchManifest() {
+      const r = await fetch('/wbsql3/manifest.json');
+      if (!r.ok) throw new Error(`manifest fetch failed: ${r.status}`);
+      return r.json();
+    }
+    async function fetchBytes(rel) {
+      const r = await fetch('/wbsql3/' + rel);
+      if (!r.ok) throw new Error(`fetch ${rel}: ${r.status}`);
+      return new Uint8Array(await r.arrayBuffer());
+    }
+
+    async function stage(pod, rel) {
+      const bytes = await fetchBytes(rel);
+      const dest = '/home/user/wbsql3/' + rel;
+      const dir  = dest.slice(0, dest.lastIndexOf('/'));
+      try { await pod.createDirectory(dir, { recursive: true }); } catch {}
+      const f = await pod.createFile(dest, 'binary');
+      await f.write(bytes.buffer);
+      await f.close();
+    }
+
+    async function bootAndStage(apiKey, storageKey) {
+      setStatus('Booting pod…');
+      const pod = await BrowserPod.boot({ apiKey, storageKey });
+      setStatus('Reading manifest…');
+      const manifest = await fetchManifest();
+      setStatus(`Staging ${manifest.length} files into guest…`);
+      for (const rel of manifest) {
+        log(`stage ${rel}\n`);
+        await stage(pod, rel);
+      }
+      return pod;
+    }
+
+    async function runGuest(pod, args) {
+      let captured = '';
+      const decoder = new TextDecoder();
+      const terminal = await pod.createCustomTerminal({
+        onOutput(buf) {
+          const view  = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+          const bytes = new Uint8Array(view.byteLength);
+          bytes.set(view);
+          const chunk = decoder.decode(bytes, { stream: true });
+          captured += chunk;
+          log(chunk);
+        },
+      });
+      await pod.run('node', args, {
+        terminal,
+        cwd: '/home/user/wbsql3',
+      });
+      return captured;
+    }
+
+    function disable(b) { buttons.forEach((x) => x.disabled = b); }
+
+    async function withRun(fn) {
+      const apiKey = apiInput.value.trim();
+      if (!apiKey) { setStatus('Provide an API key.', 'fail'); return; }
+      disable(true);
+      out.textContent = '';
+      try {
+        await fn(apiKey, storageInput.value.trim() || 'wbsql3-test');
+      } catch (e) {
+        log('\n[exception] ' + (e && e.stack || e) + '\n');
+        setStatus('FAIL: ' + (e && e.message || e), 'fail');
+      } finally {
+        disable(false);
+      }
+    }
+
+    $('runSmoke').addEventListener('click', () => withRun(async (apiKey, storageKey) => {
+      const pod = await bootAndStage(apiKey, storageKey);
+      setStatus('Running smoke.js inside guest…');
+      const stdout = await runGuest(pod, ['/home/user/wbsql3/smoke.js']);
+      setStatus(stdout.includes('OK — wbsql3 ran inside browserpod.') ? 'PASS — smoke' : 'FAIL — smoke', stdout.includes('OK') ? 'pass' : 'fail');
+    }));
+
+    $('runWrite').addEventListener('click', () => withRun(async (apiKey, storageKey) => {
+      const pod = await bootAndStage(apiKey, storageKey);
+      const token = 'tok-' + Date.now();
+      sessionStorage.setItem('wbsql3.lastToken', token);
+      setStatus(`Running write.js (token=${token}) inside guest…`);
+      const stdout = await runGuest(pod, ['/home/user/wbsql3/write.js', token]);
+      const ok = stdout.includes('OK — persisted');
+      setStatus(ok ? `WROTE — token ${token}. Click "Persist: read back" in a NEW tab/reload to verify.` : 'FAIL — write', ok ? 'pass' : 'fail');
+    }));
+
+    $('runRead').addEventListener('click', () => withRun(async (apiKey, storageKey) => {
+      const pod = await bootAndStage(apiKey, storageKey);
+      const want = sessionStorage.getItem('wbsql3.lastToken') || '';
+      setStatus(`Running read.js (expecting ${want || 'any marker'}) inside guest…`);
+      const stdout = await runGuest(pod, ['/home/user/wbsql3/read.js', want]);
+      const ok = stdout.includes('OK — persistence verified');
+      setStatus(ok ? `PASS — DB survived pod reboot (storageKey=${storageKey})` : 'FAIL — persistence', ok ? 'pass' : 'fail');
+    }));
+
+    $('runShell').addEventListener('click', () => withRun(async (apiKey, storageKey) => {
+      const pod = await bootAndStage(apiKey, storageKey);
+      setStatus('Starting interactive shell — focus the terminal below.', 'pass');
+      const term = await pod.createDefaultTerminal($('term'));
+      // Don't await — keep the shell alive until user types .quit
+      pod.run('node', ['/home/user/wbsql3/repl.js'], {
+        terminal: term,
+        cwd: '/home/user/wbsql3',
+        echo: true,
+      });
+    }));
+  </script>
+</body>
+</html>
